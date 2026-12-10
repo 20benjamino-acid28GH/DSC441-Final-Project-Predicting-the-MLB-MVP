@@ -1,0 +1,924 @@
+---
+title: "DSC441FP"
+author: "Benjamin Nededog"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r}
+library(dplyr)
+library(tidyverse)
+library(caret)
+
+# load the data
+batting <- read.csv('batting.csv')
+fielding <- read.csv('fielding.csv')
+player_award <- read.csv('player_award.csv')
+player_award_vote <- read.csv('player_award_vote.csv')
+player <- read.csv('player.csv')
+
+# change the cy young and mvp labels in player_award_vote's award_id col for 
+# cleaner joining with player_award
+player_award_vote[player_award_vote['award_id'] == 'Cy Young',]['award_id'] = 'Cy Young Award'
+player_award_vote[player_award_vote['award_id'] == 'MVP',]['award_id'] = 'Most Valuable Player'
+
+# set NA values for intentional walks, hit by pitches, sacrifice hits,
+# sacrifice flies, and ground-into-double-plays to zeros instead. 
+batting[is.na(batting['ibb']),]['ibb'] = 0
+batting[is.na(batting['hbp']),]['hbp'] = 0
+batting[is.na(batting['sh']),]['sh'] = 0
+batting[is.na(batting['sf']),]['sf'] = 0
+batting[is.na(batting['g_idp']),]['g_idp'] = 0
+# join player_award and player_award_vote to have a player's award, and points
+# won in one table
+combined_awards <- left_join(player_award, player_award_vote, 
+                             by = c('player_id', 'award_id', 'year', 'league_id'))
+
+# subset the data for only MVP award winners, as that is who I am focusing on,
+# and also remove unimportant tie and notes columns from table
+combined_awards <- combined_awards[combined_awards['award_id'] == 'Most Valuable Player',]
+combined_awards <- combined_awards %>% dplyr::select(-c('tie', 'notes'))
+
+# create the full table by joining the batting and fielding tables into combined
+# awards
+full_data <- left_join(combined_awards, batting, 
+                       by = c('player_id', 'year', 'league_id'))
+# only info i need from fielding is their position, remove all other fielding
+# metrics
+full_data <- left_join(full_data, fielding, by = c('player_id', 'year', 'stint',
+                                                   'team_id', 'league_id'),
+                       suffix = c('.bat', '.def'))
+full_data <- full_data %>% dplyr::select(-c('g.def':'zr' ))
+
+# only info i need from player data is name_given and player_id to join
+player_trimmed <- player %>% dplyr::select(c('player_id', 'name_given'))
+full_data <- left_join(full_data, player_trimmed, by = 'player_id')
+
+# clean NA values
+
+# Ty Cobb's 1911 season strikeouts as seen on baseball reference
+full_data[1,]$so = 42
+
+# Tris Speaker's 1912 season strikeouts and caught stealing as seen on baseball 
+# reference
+full_data[3,]$so = 36
+full_data[3,]$cs = 28
+
+# remove the pitchers that won an MVP, i am focusing only on batters
+full_data <- full_data[full_data['pos'] != 'P',]
+
+# aggregate across MVP winner's caught stealing means to replace NA values for
+# cs in full_data table
+full_data[is.na(full_data$cs.bat),]$cs.bat = round(mean(full_data$cs.bat, na.rm = TRUE))
+
+full_data <- full_data %>% dplyr::select(-c('stint', 'team_id'))
+
+# create points_won_percentage column to make comparisons more fair, as max #
+# of points you can win increased over time, therefore # of points a player won
+# in 2000 could be more than the max points available in 1940
+full_data['points_won_percentage'] = round(full_data$points_won / full_data$points_max, 3) * 100 
+
+head(full_data)
+
+# create clean data that will be used for actual processing by removing unique
+# identifiers (player_id, award_id, year, league_id, name_given) and 'duplicate' 
+# variables (points_won and points_max were used to calculate 
+# points_won_percentage, a much more useful predcitor rendering the previous two 
+# redundant). Also remove votes_first since that is something I want to try and 
+# predict separately in the future
+clean_data <- full_data %>% dplyr::select(-c('player_id':'votes_first', 'name_given'))
+head(clean_data)
+
+# create a normalized version of clean_data
+preProc <- preProcess(clean_data, method = c('center', 'scale'))
+clean_norm <- predict(preProc, clean_data)
+```
+
+# Data Exploration
+```{r}
+library(ggplot2)
+library(corrplot)
+library(caret)
+
+# count of each position that won an MVP
+ggplot(clean_data, aes(x = pos, fill = pos)) + 
+  geom_bar() +
+  geom_text(
+    stat = 'count',
+    aes(label = ..count.., color = pos),
+    vjust = -0.5
+  ) +
+  labs(
+    title = 'MVP Winners by Defensive Position',
+    x = 'Position',
+    y = 'Number of MVP Winners'
+  ) +
+  theme_minimal()
+
+# distribution of percentage of points won, faceted by position
+ggplot(clean_data, aes(x = points_won_percentage)) +
+  geom_histogram(binwidth = 5) +
+  facet_wrap(~pos)
+
+# boxplot of games played by position, can see an extreme outlier not just in 
+# the OF but across the whole data. upon investigation this is pitcher Walter
+# Johnson that played a non-trivial amount of games as a batter as well, to
+# the point where he logged decent batting numbers. However, he is far away from
+# the games played from any other MVP winner, so it is safe to assume his MVP
+# victory did not result from his batting statistics (at least not strongly).
+ggplot(clean_data, aes(x = as.factor(pos), y = g.bat)) +
+  geom_boxplot()
+nrow(clean_data)
+
+# i see there is only one observation with a g.bat value under 100 at 54
+# getting that observation with this information, i find it is Walter Johnson
+# (given name Walter Perry), and i remove him from the clean data because he
+# did not win the MVP based off his hitting stats (look at his baseball ref page,
+# he was an insanely good pitcher).
+head(sort(full_data$g.bat))
+full_data[full_data['g.bat'] == 54,]
+clean_data <- clean_data[clean_data['g.bat'] != 54,]
+
+# create the boxplot again, scale much more readable without the entry
+# other outliers i will keep because while they are low in terms of games played,
+# it is still a significant amount of playing time and players with this much
+# playing time (100 games or more) are typically not entirely discredited in
+# MVP discussions in public forum, and are also, by official rule, eligible
+# for the MVP race (clearly since they won it).
+ggplot(clean_data, aes(x = as.factor(pos), y = g.bat)) +
+  geom_boxplot()
+nrow(clean_data)
+
+# make a version of clean_data with position as dummy var for PCA and knn
+# classification later
+dummy <- dummyVars(points_won_percentage ~., data = clean_data)
+dummies <- as.data.frame(predict(dummy, newdata = clean_data))
+
+# create correlation matrices to find highly related predictors
+# ABs highly correlated with g.bat and hits (h), i will remove ABs as it is
+# a redundant predictor.
+corrplot(cor(dummies))
+corrplot(cor(dummies), method = 'number')
+
+
+
+
+```
+# Data Transformation and Variable Relationships
+```{r}
+library(car)
+
+# convert (combine) counting stats into rate stats OBP and SLG (technically
+# still counting stats, just containing all relevant info about the counting
+# stats into two stats instead of 7-8 separate stats). then remove ab from
+# data since it is highly correlated with g.bat, also remove all other
+# newly redundant data
+dummies$OBP <- round((dummies$h + dummies$bb + dummies$hbp + dummies$ibb) / 
+  (dummies$ab + dummies$bb + dummies$hbp + dummies$ibb + dummies$sf), 3)
+dummies$SLG <- round((2*dummies$double + 3*dummies$triple + 4*dummies$hr + 
+                        (dummies$h - dummies$double - dummies$triple - dummies$hr))
+                     / dummies$ab, 3)
+# have to specify dplyr due to masking from MASS package
+# keep HRs because it is a common topic brought up in MVP discussions, will
+# remove if extremely highly correlated or redundant
+dummies_red <- dummies %>% dplyr::select(-c('ab', 'h':'triple', 'bb', 'ibb':'hbp', 'sf'))
+
+# check correlations again
+corrplot(cor(dummies_red))
+corrplot(cor(dummies_red), method = 'number')
+
+# homeruns moderately correlated with RBIs and SOs, which is expected. players
+# that hit more homeruns tend to drive in more runs at the expense of striking
+# out more. these variables will remain since they are common arguments when
+# talking about potential MVPs (strikeouts less so than RBIs). new attribute
+# SLG moderately correlated with HR, and by extension RBIs and SOs as well.
+# SLG takes into account HRs which is the cause of the moderately high correlation,
+# but also takes into account weighted version of singles, doubles, and triples
+# (HRs are weighted as well), so it will remain. OBP and SLG also moderately
+# correlated because OBP takes into account every time a hitter reaches base
+# safely (which includes all scenarios covered in SLG, just not weighted and
+# also excluding BBs, HBPs, and IBBs.) Due to OBP taking into account walks,
+# it will remain.
+
+# add points_won_percentage back into reduced data with dummies to allow for
+# linear model creation to test VIF (and for linear regression soon)
+#dummies_red$points_won_percentage <- clean_data$points_won_percentage
+#dummies$points_won_percentage <- clean_data$points_won_percentage
+#dummies_lm <- lm(points_won_percentage ~., data = dummies)
+#dummies_red_lm <- lm(points_won_percentage ~., data = dummies_red)
+
+
+# create a reduced model of clean_data by adding SLG and OBP to clean_data and
+# removing the redundant variables
+clean_data <- clean_data %>% dplyr::select(-c('g.bat'))
+
+clean_data_full <- clean_data
+clean_data_full$OBP <- dummies$OBP
+clean_data_full$SLG <- dummies$SLG
+clean_data_red <- clean_data_full %>% dplyr::select(-c('h':'triple', 'bb', 'ibb':'hbp', 'sf'))
+
+# make a normalized version of clean_data_full and clean_data_red
+preProc <- preProcess(clean_data_full, method = c('center', 'scale'))
+clean_norm_full <- predict(preProc, clean_data_full)
+
+preProc2 <- preProcess(clean_data_red, method = c('center', 'scale'))
+clean_norm_red <- predict(preProc2, clean_data_red)
+
+# run VIF on both
+clean_full_lm <- lm(points_won_percentage ~., data = clean_norm_full)
+vif(clean_full_lm)
+# SLG, OBP, bb, hr, h, ab have very high VIF
+# inital lm has ab, h, double, cs.bat, bb, so, ibb, sf, and OBP as significant
+
+clean_red_lm <- lm(points_won_percentage ~., data = clean_norm_red)
+vif(clean_red_lm)
+# only SLG has VIF above 10 (11.488739)
+# initial lm has SLG, SO, RBI, HR as significant
+
+# also check for model without SLG and OBP
+clean_lm <- lm(points_won_percentage ~., data = clean_data)
+vif(clean_lm)
+# low VIF across the variables, other than AB
+# initial lm has intercept, ab, double, cs.bat, so, and sf as significant, adj
+# R2 as 0.2629
+```
+# Significant Variable Selection
+```{r}
+library(MASS)
+
+# run forward and backward selection on the reduced model with SLG and OBP
+red_step <- stepAIC(clean_red_lm, direction = 'backward')
+summary(red_step) # Adj R2 = 0.2218, 4/7 included predictors significant
+
+red_empty <- lm(points_won_percentage ~ 1, data = clean_norm_red)
+red_step2 <- stepAIC(red_empty, direction = 'forward', 
+                     scope = list(upper = clean_red_lm, lower = red_empty))
+summary(red_step2) # Adj R2 = 0.2196, 4/6 included predictors significant
+
+# run forward and backward selection on full model with SLG and OBP
+full_step <- stepAIC(clean_full_lm, direction = 'backward')
+summary(full_step) # Adj R2 = 0.297, lots of significant predictors (11/12 of
+# included predictors significant)
+
+full_empty <- lm(points_won_percentage ~ 1, data = clean_norm_full)
+full_step2 <- stepAIC(full_empty, direction = 'forward', 
+                      scope = list(upper = clean_full_lm, lower = full_empty))
+summary(full_step2) # Adj R2 = 0.276, only 6 significant predictors included
+
+# run forward and backward selection on the data without SLG and OBP
+clean_step <- stepAIC(clean_lm, direction = 'backward')
+summary(clean_step) # Adj R2 = 0.276, 7/9 included predictors significant and
+# intercept is significant
+
+clean_empty <- lm(points_won_percentage ~ 1, data = clean_norm)
+clean_step2 <- stepAIC(clean_empty, direction = 'forward', 
+                       scope = list(upper = clean_lm, lower = clean_empty))
+summary(clean_step2) # Adj R2 = 0.273, 7/8 included predictors significant
+
+# check VIF of reduced model of model with OBP and SLG without their parent
+# predictors
+clean_red_lm2 <- lm(points_won_percentage ~ hr + rbi + sb.bat + cs.bat + so +
+                      OBP + SLG, data = clean_norm_red)
+summary(clean_red_lm2) # Adj R2 0.2218
+vif(clean_red_lm2)
+
+# check VIF of reduced models of full model with OBP, SLG, and their parent
+# predictors to see if values are still high
+clean_full_lm2 <- lm(points_won_percentage ~ ab + h + double + rbi + 
+                       cs.bat + bb + so + ibb + sf + OBP, data = clean_norm_full)
+summary(clean_full_lm2) 
+vif(clean_full_lm2)
+# only VIF above 10 is OBP and AB, let's check Adj R2 of model without them
+clean_full_lm2 <- lm(points_won_percentage ~ h + double + rbi +
+                       cs.bat + bb + so + ibb + sf, data = clean_norm_full)
+summary(clean_full_lm2) # Adj R2 = 0.2406
+vif(clean_full_lm2)
+
+clean_full_lm3 <- lm(points_won_percentage ~ SLG + cs.bat + sf + double + so +
+                       OBP, data = clean_norm_full)
+summary(clean_full_lm3) # Adj R2 = 0.276
+vif(clean_full_lm3)
+# No VIFs above 5, model likely has no significant multicollinearity
+
+# check VIF of reduced model of original model without OBP and SLG
+# *both variable selection methods ended up with the same model
+clean_lm2 <- lm(points_won_percentage ~ ab + r + double + rbi + cs.bat + so +
+                  ibb + sf, data = clean_norm)
+summary(clean_lm2) # Adj R2 = 0.273
+vif(clean_lm2)
+
+# No VIFs above 5, model likely has no significant multicollinearity
+
+# the reduced model for the model with the full set of predictors (OBP + SLG +
+# their parent predictors) and the reduced model for the original data (no OBP
+# and SLG) came out to have similar Adj R2 and no significant multicollinearity.
+# I will elect to do regression analysis with the model including OBP and SLG
+# because I personally think it will be better to use those predictors since
+# they include and weight many of the other predictors in the data. Also all of
+# its coefficeints are positive, where the other model has a negative
+# coefficient for ab. But if I have time I may go back and run regression on the 
+# reduced original data as well.
+```
+# Regression Analysis
+```{r}
+library(DAAG)
+
+# the base model and data we are using, for reference
+clean_norm2 <- clean_norm_full %>% 
+  dplyr::select(c('points_won_percentage', 'SLG', 'cs.bat', 'sf', 'double', 'so', 'OBP'))
+clean_full_lm3 <- lm(points_won_percentage ~., data = clean_norm2)
+summary(clean_full_lm3) # Adj. R2 0.276
+str(clean_norm2)
+
+# check full-interaction model
+clean_full_intlm <- lm(points_won_percentage ~.*., data = clean_norm2)
+summary(clean_full_intlm) # Adj R2 0.3204
+
+# reduce interactions to these based off most significant interactions from
+# full-interaction model
+clean_full_lm4 <- lm(points_won_percentage ~. + SLG*so + double*OBP + 
+                       double*cs.bat + sf*OBP + SLG*sf, data = clean_norm2)
+summary(clean_full_lm4) # Adj R2 0.3282
+
+# create all second-order predictors
+clean_norm3 <- clean_norm2
+clean_norm3$sqSLG <- (clean_norm2$SLG)^2
+clean_norm3$sqcs.bat <- (clean_norm2$cs.bat)^2
+clean_norm3$sqsf <- (clean_norm2$sf)^2
+clean_norm3$sqdouble <- (clean_norm2$double)^2
+clean_norm3$sqso <- (clean_norm2$so)^2
+clean_norm3$sqOBP <- (clean_norm2$OBP)^2
+
+# full second-order model
+clean_full_secord <- lm(points_won_percentage ~. + SLG*so + double*OBP + 
+                       double*cs.bat + sf*OBP + SLG*sf, data = clean_norm3)
+summary(clean_full_secord) # Adj R2 = 0.3395
+
+# keep squared OBP since it was only squared predictor that was deemed
+# significant
+clean_full_lm5 <- lm(points_won_percentage ~. + SLG*so + double*OBP + 
+                       double*cs.bat + sf*OBP + SLG*sf +
+                       clean_norm3$sqOBP, data = clean_norm2)
+summary(clean_full_lm5) # Adj R2 = 0.3344
+
+# create final expanded dataset from regression to use for cross-validation
+clean_norm4 <- clean_norm2
+clean_norm4$SLGxSO <- clean_norm2$SLG * clean_norm2$so
+clean_norm4$DOUBxOBP <- clean_norm2$double * clean_norm2$OBP
+clean_norm4$DOUBxCS <- clean_norm2$double * clean_norm2$cs.bat
+clean_norm4$SFxOBP <- clean_norm2$sf * clean_norm2$OBP
+clean_norm4$SLGxSF <- clean_norm2$SLG * clean_norm2$sf
+clean_norm4$sqOBP <- clean_norm3$sqOBP
+
+set.seed(123)
+
+# try partition 70/30 first, but will also try k-fold due to relatively small
+# number of rows (311 for full dataset)
+partition <- sample(2, nrow(clean_norm4), replace = TRUE, prob = c(0.70, 0.30))
+train <- clean_norm4[partition == 1,]
+test <- clean_norm4[partition == 2,]
+
+train_model <- lm(points_won_percentage ~., data = train)
+summary(train_model)
+
+prediction <- predict(train_model, test)
+actual <- test$points_won_percentage
+cor(prediction, actual)
+plot(prediction, actual)
+
+# model validation correlation only at 0.578, ok but could be better
+
+# check residuals
+residuals <- train_model$residuals
+hist(residuals)
+plot(train_model)
+
+# try k-fold cross-validation
+out <- cv.lm(data = clean_norm4, form.lm = formula(points_won_percentage ~.),
+             plotit = 'Observed', m = 3)
+```
+# Classification
+```{r}
+library(tidyverse)
+library(ggplot2)
+library(caret)
+library(rattle)
+library(rpart)
+library(pROC)
+library(kknn)
+library(glmnet)
+
+# create a label from the original awards data for whether the player in the
+# MVP race actually won it or not
+mvp_win_class <- player_award %>% filter(award_id == 'Most Valuable Player') %>%
+  dplyr::select(-c('tie', 'notes'))
+
+# create target column
+mvp_win_class$mvp_win <- 'yes'
+
+# flip join from what we did originally to keep all of the mvp candidates in
+# player_award_vote, not just the ones that won MVP
+combined_awards2 <- left_join(player_award_vote, mvp_win_class, 
+                              by = c('player_id', 'award_id', 'year', 'league_id'))
+
+# filter for only MVP candidates
+combined_awards2 <- combined_awards2 %>% filter(award_id == 'Most Valuable Player')
+
+# if the value in mvp_win is NA, set to 'no' since they are the ones that did
+# not actually win, else set to 'yes'
+combined_awards2$mvp_win <- ifelse(is.na(combined_awards2$mvp_win), 
+                                   'no', 'yes')
+
+# set the mvp_win column to a factor
+combined_awards2$mvp_win <- as.factor(combined_awards2$mvp_win)
+head(combined_awards2)
+
+# ***Repeated code from the start to create another full data table*** #
+
+# create the full table by joining the batting and fielding tables into combined
+# awards
+full_data2 <- left_join(combined_awards2, batting, 
+                       by = c('player_id', 'year', 'league_id'))
+# only info i need from fielding is their position, remove all other fielding
+# metrics
+full_data2 <- left_join(full_data2, fielding, by = c('player_id', 'year', 'stint',
+                                                   'team_id', 'league_id'),
+                       suffix = c('.bat', '.def'))
+full_data2 <- full_data2 %>% dplyr::select(-c('g.def':'zr'))
+
+# only info i need from player data is name_given and player_id to join
+player_trimmed2 <- player %>% dplyr::select(c('player_id', 'name_given'))
+full_data2 <- left_join(full_data2, player_trimmed2, by = 'player_id')
+
+# clean NA values
+
+# Ty Cobb's 1911 season strikeouts as seen on baseball reference
+full_data2[1,]$so = 42
+
+# Tris Speaker's 1912 season strikeouts and caught stealing as seen on baseball 
+# reference
+full_data2[3,]$so = 36
+full_data2[3,]$cs = 28
+
+# remove the pitchers that won an MVP, i am focusing only on batters
+full_data2 <- full_data2[full_data2['pos'] != 'P',]
+
+# aggregate across MVP winner's caught stealing means to replace NA values for
+# cs in full_data table
+full_data2[is.na(full_data2$cs.bat),]$cs.bat = round(mean(full_data2$cs.bat, na.rm = TRUE))
+
+full_data2 <- full_data2 %>% dplyr::select(-c('stint', 'team_id'))
+
+# set below variables to means of the data to make them more useful
+full_data2$ibb <- ifelse(full_data2$ibb == 0, mean(full_data2$ibb, na.rm = TRUE),
+                         full_data2$ibb)
+full_data2$hbp <- ifelse(full_data2$hbp == 0, mean(full_data2$hbp, na.rm = TRUE),
+                         full_data2$hbp)
+full_data2$sh <- ifelse(full_data2$sh == 0, mean(full_data2$sh, na.rm = TRUE),
+                         full_data2$sh)
+full_data2$sf <- ifelse(full_data2$sf == 0, mean(full_data2$sf, na.rm = TRUE),
+                         full_data2$sf)
+full_data2$g_idp <- ifelse(full_data2$g_idp == 0, mean(full_data2$g_idp, na.rm = TRUE),
+                         full_data2$g_idp)
+
+# remove the rows with award_id as NA (ghost rows? not sure how they got here)
+full_data2 <- full_data2[!is.na(full_data2['award_id']),]
+
+# set NA strikeouts to mean of strikeouts in data
+full_data2$so <- ifelse(is.na(full_data2$so), mean(full_data2$so, na.rm = TRUE),
+                        full_data2$so)
+
+# set pos to factor
+full_data2$pos <- as.factor(full_data2$pos)
+
+# get rid of unique/useless predictors for classification purposes
+clean_class <- full_data2 %>% dplyr::select(-c('award_id', 'year', 'league_id', 
+                                       'player_id', 'points_won', 'points_max',
+                                       'votes_first', 'name_given'))
+head(clean_class) 
+
+### Decision Tree ###
+
+# basic decision tree
+train_control <- trainControl(method = 'cv', number = 10)
+
+tree1 <- train(mvp_win ~., data = clean_class, method = 'rpart',
+               trControl = train_control)
+tree1
+
+pred_tree <- predict(tree1, clean_class)
+cm <- confusionMatrix(clean_class$mvp_win, pred_tree)
+cm
+
+fancyRpartPlot(tree1$finalModel, caption = '')
+
+metrics <- as.data.frame(cm$byClass)
+metrics['Sensitivity',]
+metrics['Specificity',]
+metrics['Precision',]
+metrics['Recall',]
+metrics['F1',]
+
+# accuracy 0.9654, Kappa = 0.2388, sensitivity = 0.9653, specificity = 0.9778
+# Precision = 0.9999, Recall = 0.9653, F1 = 0.9823
+
+# test vs. train
+index <- createDataPartition(y = clean_class$mvp_win, p = 0.7, list = FALSE)
+train_set <- clean_class[index,]
+test_set <- clean_class[-index,]
+
+# Tree 2
+hypers = rpart.control(minsplit = 2, maxdepth = 1, minbucket = 2)
+tree2 <- train(mvp_win ~., data = train_set, control = hypers, 
+               method = 'rpart1SE', trControl = train_control)
+# evaluate training set fit
+pred_tree <- predict(tree2, train_set)
+cfm_train <- confusionMatrix(train_set$mvp_win, pred_tree)
+
+# evaluate test set fit
+pred_tree <- predict(tree2, test_set)
+cfm_test <- confusionMatrix(test_set$mvp_win, pred_tree)
+
+# get training and test accuracy, and number of nodes
+a_train <- cfm_train$overall[1]
+a_test <- cfm_test$overall[1]
+nodes <- nrow(tree2$finalModel$frame)
+
+# Form the table
+comp_tbl <- data.frame('Nodes' = nodes, 'TrainAccuracy' = a_train, 
+                       'TestAccuracy' = a_test, 'MaxDepth' = 1, 'Minsplit' = 2,
+                       'Minbucket' = 2)
+
+# Tree 3
+hypers = rpart.control(minsplit = 5, maxdepth = 2, minbucket = 5)
+tree3 <- train(mvp_win ~., data = train_set, method = 'rpart1SE',
+               trControl = train_control, control = hypers)
+# evaluate training set fit
+pred_tree <- predict(tree3, train_set)
+cfm_train <- confusionMatrix(train_set$mvp_win, pred_tree)
+
+# evaluate test set fit
+pred_tree <- predict(tree3, test_set)
+cfm_test <- confusionMatrix(test_set$mvp_win, pred_tree)
+
+# get training and test accuracy, and number of nodes
+a_train <- cfm_train$overall[1]
+a_test <- cfm_test$overall[1]
+nodes <- nrow(tree3$finalModel$frame)
+
+# Add rows
+comp_tbl <- comp_tbl %>% rbind(list(nodes, a_train, a_test, 2, 5, 5))
+
+# Tree 4
+hypers = rpart.control(minsplit = 25, maxdepth = 3, minbucket = 25)
+tree4 <- train(mvp_win ~., data = train_set, method = 'rpart1SE',
+               trControl = train_control, control = hypers)
+# evaluate training set fit
+pred_tree <- predict(tree4, train_set)
+cfm_train <- confusionMatrix(train_set$mvp_win, pred_tree)
+
+# evaluate test set fit
+pred_tree <- predict(tree4, test_set)
+cfm_test <- confusionMatrix(test_set$mvp_win, pred_tree)
+
+# get training and test accuracy, and number of nodes
+a_train <- cfm_train$overall[1]
+a_test <- cfm_test$overall[1]
+nodes <- nrow(tree4$finalModel$frame)
+
+# Add rows
+comp_tbl <- comp_tbl %>% rbind(list(nodes, a_train, a_test, 3, 25, 25))
+
+# Tree 5
+hypers = rpart.control(minsplit = 50, maxdepth = 4, minbucket = 50)
+tree5 <- train(mvp_win ~., data = train_set, method = 'rpart1SE',
+               trControl = train_control, control = hypers)
+# evaluate training set fit
+pred_tree <- predict(tree5, train_set)
+cfm_train <- confusionMatrix(train_set$mvp_win, pred_tree)
+
+# evaluate test set fit
+pred_tree <- predict(tree5, test_set)
+cfm_test <- confusionMatrix(test_set$mvp_win, pred_tree)
+
+# get training and test accuracy, and number of nodes
+a_train <- cfm_train$overall[1]
+a_test <- cfm_test$overall[1]
+nodes <- nrow(tree5$finalModel$frame)
+
+# Add rows
+comp_tbl <- comp_tbl %>% rbind(list(nodes, a_train, a_test, 4, 50, 50))
+
+# Tree 6
+hypers = rpart.control(minsplit = 500, maxdepth = 4, minbucket = 500)
+tree6 <- train(mvp_win ~., data = train_set, method = 'rpart1SE',
+               trControl = train_control, control = hypers)
+# evaluate training set fit
+pred_tree <- predict(tree6, train_set)
+cfm_train <- confusionMatrix(train_set$mvp_win, pred_tree)
+
+# evaluate test set fit
+pred_tree <- predict(tree6, test_set)
+cfm_test <- confusionMatrix(test_set$mvp_win, pred_tree)
+
+# get training and test accuracy, and number of nodes
+a_train <- cfm_train$overall[1]
+a_test <- cfm_test$overall[1]
+nodes <- nrow(tree6$finalModel$frame)
+
+# Add rows
+comp_tbl <- comp_tbl %>% rbind(list(nodes, a_train, a_test, 4, 500, 500))
+
+# Tree 7
+hypers = rpart.control(minsplit = 1000, maxdepth = 8, minbucket = 1000)
+tree7 <- train(mvp_win ~., data = train_set, method = 'rpart1SE',
+               trControl = train_control, control = hypers)
+# evaluate training set fit
+pred_tree <- predict(tree7, train_set)
+cfm_train <- confusionMatrix(train_set$mvp_win, pred_tree)
+
+# evaluate test set fit
+pred_tree <- predict(tree7, test_set)
+cfm_test <- confusionMatrix(test_set$mvp_win, pred_tree)
+
+# get training and test accuracy, and number of nodes
+a_train <- cfm_train$overall[1]
+a_test <- cfm_test$overall[1]
+nodes <- nrow(tree7$finalModel$frame)
+
+# Add rows
+comp_tbl <- comp_tbl %>% rbind(list(nodes, a_train, a_test, 8, 1000, 1000))
+comp_tbl
+
+# From these parameter tunings, we see tree 4 got the best results in terms
+# of accuracy.
+
+fancyRpartPlot(tree4$finalModel, caption = '')
+
+# create final comparison table to compare tree4 to basic tree
+# start with basic tree stats
+final_comp_tbl <- data.frame('Sensitivity' = metrics['Sensitivity',],
+                       'Specificity' = metrics['Specificity',],
+                       'Precision' = metrics['Precision',],
+                       'Recall' = metrics['Recall',],
+                       'F1' = metrics['F1',])
+
+# evaluate training set fit
+pred_tree <- predict(tree4, train_set)
+cfm_train <- confusionMatrix(train_set$mvp_win, pred_tree)
+
+# evaluate test set fit
+pred_tree <- predict(tree4, test_set)
+cfm_test <- confusionMatrix(test_set$mvp_win, pred_tree)
+
+# training metrics
+metrics2 <- as.data.frame(cfm_train$byClass)
+sens <- metrics2['Sensitivity',]
+spec <- metrics2['Specificity',]
+prec <- metrics2['Precision',]
+rec <- metrics2['Recall',]
+f1 <- metrics2['F1',]
+
+# add training metrics to comparison
+final_comp_tbl <- final_comp_tbl %>% rbind(list(sens, spec, prec, rec, f1))
+
+
+# testing metrics
+metrics2 <- as.data.frame(cfm_test$byClass)
+sens <- metrics2['Sensitivity',]
+spec <- metrics2['Specificity',]
+prec <- metrics2['Precision',]
+rec <- metrics2['Recall',]
+f1 <- metrics2['F1',]
+
+# add testing metrics to comparison
+final_comp_tbl <- final_comp_tbl %>% rbind(list(sens, spec, prec, rec, f1))
+final_comp_tbl
+
+# original tree seems to have the best metrics, make an ROC curve for it
+pred_prob <- predict(tree1, test_set, type = 'prob')
+roc_obj <- roc((test_set$mvp_win), pred_prob[,1])
+plot(roc_obj, print.auc = TRUE)
+
+### KNN Classification ###
+
+# set the control parameter
+train_control <- trainControl(method = 'cv', number = 10)
+# fit the model
+knn <- train(mvp_win ~., data = train_set, method = 'knn', 
+             trControl = train_control, tuneLength = 20)
+# evaluate fit
+knn
+
+# evaluate fit with a confusion matrix
+pred_knn <- predict(knn, test_set)
+knn_cm <- confusionMatrix(test_set$mvp_win, pred_knn)
+
+knn_metrics <- as.data.frame(knn_cm$byClass)
+sens <- knn_metrics['Sensitivity',]
+spec <- knn_metrics['Specificity',]
+prec <- knn_metrics['Precision',]
+rec <- knn_metrics['Recall',]
+f1 <- knn_metrics['F1',]
+
+# put results in a dataframe
+knn_met_tbl <- data.frame('Sensitivity' = sens,
+                       'Specificity' = spec,
+                       'Precision' = prec,
+                       'Recall' = rec,
+                       'F1' = f1)
+knn_met_tbl
+
+# get the AUROC for basic knn
+pred_prob <- predict(knn, test_set, type = 'prob')
+roc_knn <- roc((test_set$mvp_win), pred_prob[,1])
+plot(roc_knn, print.auc = TRUE)
+
+# using kknn to specify k and distance functions, and also to use normalization
+tuneGrid <- expand.grid(kmax = 3:7,
+                        kernel = 'rectangular',
+                        distance = 1:2)
+kknn_fit <- train(mvp_win ~.,
+                  data = train_set,
+                  method = 'kknn',
+                  trControl = train_control,
+                  preProcess = c('center', 'scale'),
+                  tuneGrid = tuneGrid)
+kknn_fit # Acc = 0.9684, Kappa = 0.5338
+
+# evaluate fit with a confusion matrix
+pred_kknn <- predict(kknn_fit, test_set)
+kknn_cm <- confusionMatrix(test_set$mvp_win, pred_kknn)
+
+kknn_metrics <- as.data.frame(kknn_cm$byClass)
+sens <- kknn_metrics['Sensitivity',]
+spec <- kknn_metrics['Specificity',]
+prec <- kknn_metrics['Precision',]
+rec <- kknn_metrics['Recall',]
+f1 <- kknn_metrics['F1',]
+
+knn_met_tbl <- knn_met_tbl %>% rbind(list(sens, spec, prec, rec, f1))
+
+# get the AUROC for kknn with tuned parameters
+pred_prob <- predict(kknn_fit, test_set, type = 'prob')
+roc_kknn <- roc((test_set$mvp_win), pred_prob[,1])
+plot(roc_kknn, print.auc = TRUE)
+
+### Logistic Regression ###
+
+# run the logistic regression on the training data
+log_reg <- glm(mvp_win ~., data = train_set, family = 'binomial')
+summary(log_reg)
+
+predicted <- predict(log_reg, newdata = test_set, type = 'response')
+
+# threshold probabilities at 0.5 and match test_set$mvp_win factor levels
+logreg_predict <- factor(ifelse(predicted > 0.5, "yes", "no"), 
+                         levels = levels(test_set$mvp_win))
+
+# generate confusion matrix
+logreg_cm <- confusionMatrix(data = logreg_predict, reference = test_set$mvp_win, positive = "yes")
+logreg_cm
+
+logreg_metrics <- as.data.frame(logreg_cm$byClass)
+sens <- logreg_metrics['Sensitivity',]
+spec <- logreg_metrics['Specificity',]
+prec <- logreg_metrics['Precision',]
+rec <- logreg_metrics['Recall',]
+f1 <- logreg_metrics['F1',]
+
+logreg_comp_tbl <- data.frame('Sensitivity' = logreg_metrics['Sensitivity',],
+                       'Specificity' = logreg_metrics['Specificity',],
+                       'Precision' = logreg_metrics['Precision',],
+                       'Recall' = logreg_metrics['Recall',],
+                       'F1' = logreg_metrics['F1',])
+logreg_comp_tbl
+
+# summary of the logistic regression suggests that there are indeed predictors
+# within the data that have a significant effect on the response mvp_win, 
+# meaning the change of response is likely not zero with these predictors
+# however, the confusion matrix of the logistic regression yields the same
+# result as the confusion matrices for decision trees and knn: these predictors
+# are not nearly enough to explain all of the variance within the response.
+```
+# Clustering Analysis
+```{r}
+library(stats)
+library(factoextra)
+library(ggplot2)
+library(tidyverse)
+library(caret)
+
+set.seed(123)
+
+# remove class label from data for clustering
+predictors <- clean_class #%>% dplyr::select(-c(mvp_win))
+# set position column to integer since clustering does not work with ordinals,
+# but don't want dummies either
+predictors$pos <- as.integer(predictors$pos)
+predictors$mvp_win <- as.integer(predictors$mvp_win)
+
+# clustering relies on distances and dissimilarities, so normalize
+preProc <- preProcess(predictors, method = c('center', 'scale'))
+predictors <- predict(preProc, predictors)
+
+### kmeans ###
+fviz_nbclust(predictors, kmeans, method = 'wss')
+fviz_nbclust(predictors, kmeans, method = 'silhouette')
+
+# silhouette and knee plots seem to suggest 2 clusters. this makes sense since
+# the class label only has two levels: you're either an MVP winner or not
+
+fit <- kmeans(predictors, centers = 2, nstart = 25)
+fit
+
+fviz_cluster(fit, data = predictors)
+
+pca <- prcomp(predictors)
+rotated_data <- as.data.frame(pca$x)
+rotated_data$Color <- clean_class$mvp_win
+ggplot(data = rotated_data, aes(x = PC1, y = PC2, col = Color)) +
+  geom_point(alpha = 0.3)
+
+### HAC ###
+
+# using manhattan since it previously generated better results than euclidean
+# in classifcation
+dist_mat <- dist(predictors, method = 'manhattan')
+
+# try complete and average linkage
+hfitComp <- hclust(dist_mat, method = 'complete')
+hfitAvg <- hclust(dist_mat, method = 'average')
+
+plot(hfitComp)
+plot(hfitAvg)
+
+fviz_nbclust(predictors, FUN = hcut, method = 'wss')
+fviz_nbclust(predictors, FUN = hcut, method = 'silhouette')
+# the knee and silhouette plots once again suggest 2 clusters
+
+cut1 <- cutree(hfitComp, k = 2)
+cut2 <- cutree(hfitAvg, k = 2)
+
+# visualize the clusters in the newly cut trees
+fviz_cluster(list(data = predictors, cluster = cut1))
+fviz_cluster(list(data = predictors, cluster = cut2))
+
+# prepare a dataframe to pair the class labels back with the data
+hac_km_comp <- data.frame(Status = clean_class$mvp_win, HAC2C = cut1, HAC2A = cut2,
+                          Kmeans = fit$cluster)
+head(hac_km_comp, n = 100)
+
+# create the cross-tabulations to evaluate the clusters for both types of HAC
+# and Kmeans
+crosstab_hac2c <- hac_km_comp %>% group_by(HAC2C) %>% dplyr::select(HAC2C, Status) %>%
+  table()
+crosstab_hac2c
+
+crosstab_hac2a <- hac_km_comp %>% group_by(HAC2A) %>% dplyr::select(HAC2A, Status) %>%
+  table()
+crosstab_hac2a
+
+crosstab_kmeans <- hac_km_comp %>% group_by(Kmeans) %>% dplyr::select(Kmeans, Status) %>%
+  table()
+crosstab_kmeans
+
+# Kmeans distributed the observations more across the two clusters, while both
+# HAC methods grouped most of the data in cluster one, whether they were a true
+# MVP winner or not. Kmeans groups most of the winners in the cluster 2, so it
+# seems to have done a good job at identifying real winners. However, most of
+# the non-winners are also in this cluster, which knowing the domain is an
+# understandable error.
+```
+
+```{r, eval = FALSE}
+### fielding data was booted from the study due to the sheer amount of NAs in
+### important independent variables that are not easily aggregable
+
+full_data <- left_join(full_data, fielding, by = c('player_id', 'year', 'stint',
+                                                   'team_id', 'league_id'),
+                       suffix = c('.bat', '.def'))
+
+# remove more unimportant/unique identifier variables. i suspect many of the 
+# defensive metrics that have a significant amount of NAs are not important,
+# but i will leave that for variable selection
+full_data <- full_data %>% select(-c('stint', 'team_id', 'inn_outs', 'gs', 'wp'))
+
+# just set any NA value in passed balls for catchers to 0 because all catchers
+# that have won MVP have recorded passed balls. all of the NA's are non-catchers
+full_data[is.na(full_data['pb']),]$pb = 0
+
+# using median due to outliers present in opponents stolen bases for catchers
+full_data[(full_data['pos'] == 'C') & (is.na(full_data['sb.def'])),]$sb.def =
+  median(full_data[full_data['pos'] == 'C',]$sb.def, na.rm = TRUE)
+full_data[is.na(full_data['sb.def']), ]$sb.def = 0
+
+# use mean to fill NA caught stealing numbers for catchers, it is more reasonable
+# than mean for stolen bases allowed for catchers
+full_data[(full_data['pos'] == 'C') & (is.na(full_data['cs.def'])),]$cs.def =
+  mean(full_data[full_data['pos'] == 'C',]$cs.def, na.rm = TRUE)
+full_data[is.na(full_data['cs.def']), ]$cs.def = 0
+
+#full_data[is.na(full_data['zr']),]$zr = mean(full_data$zr, na.rm = TRUE)
+```
